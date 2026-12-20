@@ -33,14 +33,14 @@ except ImportError:
     _TD_TRANSPORT = (ConnectionError, TimeoutError)
 TD_WAITS = (5, 10, 20)
 
-from . import pitch_view, angle, geocost, lean, measure_own, patch, photo, prompts, texcost
+from . import lean, pitch_view, angle, geocost, measure_own, patch, photo, prompts, texcost
 from .tiltpick import add_mid_tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
 from .budget import (CALL_LIMIT, CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, call_credits,
                      exact_case, worst_case)
 from .fallback import fallback_module
-from .images import data_url, object_closeup, photo_background, png_data_url, to_jpeg, view_sheet, zoomed_views
+from .images import data_url, object_closeup, object_square, photo_background, side_by_side, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
 
 SOL = "gpt-6.2-sol"
@@ -75,9 +75,6 @@ SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985
 TEXT_CHECK_ID = 9984
-LEAN_ID = 9962
-LEAN_MAX_OUTPUT = 4096
-LEAN_MIN_OUTPUT = LEAN_MAX_OUTPUT // 2  # leave room for a complete structured comparison
 FACE_ON_ID = 9960
 FO_FLAT = 0.21
 FO_STAND = 0.5
@@ -121,11 +118,18 @@ ASTRA_STEPS = (6, 4, 1)
 
 
 ASTRA62 = "gpt-6.2-astra"
+LATE = "gpt-6.3-astra"
+LATE_FIRST = 6
+LATE_THINKING = 5500
+LATE_NEED = 11500
+LATE_KEEP = 16000
+EDIT_ROUNDS = (5,)
+EDIT_SIZE = 12000
+EDIT_OUTPUT = 10000
+KEEP_FROM = 4
+MAX_THINKING = 18000
 LA_CAP = 8000
 P12_EFFORT = "high"
-
-PFG = '\n\nParts first in this rewrite: check every distinct part the target shows (handles, bases, buttons, dials, control panels, legs, bulbs, holes, mounts, straps, lids, wheels, text panels) in the close-ups and the grid. Add every part the module lacks and move or reshape every part it places or shapes wrongly before any other shape, material or color change, and keep the parts that are already correct.'
-PFG_STEPS = (2, 3, 4)
 P12_STEP = -1
 P12_MAX_OUTPUT = 6000
 P12_MIN_OUTPUT = 2000
@@ -137,6 +141,10 @@ P12_ROOM = 5000
 P12_CHARS_PER_TOKEN = 2.5
 P12_TOKENS_PER_IMAGE = 1500
 
+LEAN_ID = 9962
+LEAN_MAX_OUTPUT = 4096
+LEAN_MIN_OUTPUT = LEAN_MAX_OUTPUT // 2
+LEAN_HELD_IMAGES = 6
 LEVEL_VIEW = RenderOptions(thetas=(0,), phis=(0,), img_size=384, gap=0, bg_color="ffffff", lighting="neutral")
 
 MID_TILT_VIEW = RenderOptions(thetas=(0, 0, 0, 0, 0), phis=(0, -10, -20, -30, -40), img_size=256, gap=0, bg_color="ffffff",
@@ -509,6 +517,23 @@ def _nonuniform_scales(raw: str) -> int:
     return n
 
 
+
+
+FACTORY_JS = (__import__("pathlib").Path(__file__).with_name("factory.js").read_text(encoding="utf-8").strip() + "\n\n")
+FACTORY_LINES = FACTORY_JS.count("\n")
+_LINE_REF = __import__("re").compile(r"\bline (\d+)(?![\d.])|\((\d+)(?=:\d+\))")
+
+
+def library_lines_removed(errors: str) -> str:
+
+    def back(m):
+        n = int(m.group(1) or m.group(2))
+        if n <= FACTORY_LINES:
+            return m.group(0)
+        return f"line {n - FACTORY_LINES}" if m.group(1) else f"({n - FACTORY_LINES}"
+    return _LINE_REF.sub(back, errors)
+
+
 class ModelCalls(Protocol):
     def create(self, *, request_id: int = 0, **params: Unpack[ResponseCreateParamsBase]) -> Response: ...
 
@@ -724,6 +749,7 @@ class StagePlan:
     merge_rounds: int = 1
     render_cap: int = 0
     tail: tuple[Step, ...] = ()
+    full: tuple[Step, ...] = ()
 
 
 @dataclass
@@ -821,7 +847,12 @@ class Pipeline:
                 self.slant_routed = True
         except Exception:
             pass
+        self.instructions = self.instructions + prompts.FAC_DOC
         self.astra_cap = ASTRA_MAX_OUTPUT
+        self.late_cap = ASTRA_MAX_OUTPUT
+        self.late = False
+        self.full_used = False
+        self.edit_lines = False
         self.gate_estimate = None
         self.rewrite_usage = {}
         self.patch_ratios: list[float] = []
@@ -835,10 +866,11 @@ class Pipeline:
         self.salt = 0
         self.end_others: list[Candidate] = []
         self.background = photo_background(image)
+        self.square = object_square(image)
         self.capped: set[int] = set()
 
     def wrap(self, raw: str, wrapper: str | None = None) -> str:
-        return normalize(raw, self.wrapper if wrapper is None else wrapper)
+        return FACTORY_JS + normalize(raw, self.wrapper if wrapper is None else wrapper)
 
     def merge_call(self, request_id: int, parent: Candidate, child: Candidate) -> Call:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
@@ -909,7 +941,65 @@ class Pipeline:
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
         return merged if merged is not None else picked
 
+    def by_line(self, model: str) -> bool:
+        """An edit that names line ranges of the numbered module."""
+        return model == LATE or self.edit_lines
+
+    def late_room(self, module: Candidate) -> tuple[int, int]:
+        """(output cap the credits still allow for one edit by LATE with its two gate asks, output cap such an edit needs)."""
+        from .budget import CHARS_PER_TOKEN, TOKENS_PER_IMAGE
+        weights = PRICING["models"][LATE]
+        text = len(self.instructions) + len(module.raw) + len(prompts.REWRITE_PATCH) + 3000
+        left = (CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits - sum(self.gate_reserve(2))
+                - (text / CHARS_PER_TOKEN + 8 * TOKENS_PER_IMAGE) * weights["input_credits_per_token"])
+        need = min(LATE_NEED, int(len(module.raw) / MODULE_CHARS_PER_TOKEN) + LATE_THINKING)
+        return min(ASTRA_MAX_OUTPUT, int(left // weights["output_credits_per_token"])), need
+
+    def late_spare(self, module: Candidate, rounds: Sequence[Step]) -> float:
+        """Credits left when the next `rounds` and then one LATE edit of LATE_KEEP tokens are paid. A whole rewrite is as long as the last one."""
+        from .budget import CHARS_PER_TOKEN, TOKENS_PER_IMAGE
+        size = len(module.raw) / MODULE_CHARS_PER_TOKEN
+        sent = (len(self.instructions) + len(module.raw) + len(prompts.REWRITE_PATCH) + 3000) / CHARS_PER_TOKEN + 8 * TOKENS_PER_IMAGE
+        sol, late = PRICING["models"][SOL], PRICING["models"][LATE]
+        asks = sum(self.gate_reserve(2))
+        whole = sent * sol["input_credits_per_token"] + max(self.oc_prev.get("whole", 0), size + 3000) * sol["output_credits_per_token"]
+        short = sent * sol["input_credits_per_token"] + EDIT_OUTPUT * sol["output_credits_per_token"]
+        edit = sent * late["input_credits_per_token"] + LATE_KEEP * late["output_credits_per_token"]
+        return CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve - self.budget.credits - sum((short if step.patch else whole) + asks for step in rounds) - edit - asks
+
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
+        self.edit_lines = False
+        rest = self.fit_plan(base, index, module)
+        self.edit_lines = bool(index in EDIT_ROUNDS and rest and rest[0].rewrites and rest[0].patch)
+        return rest
+
+    def fit_plan(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
+        """Rounds before LATE_FIRST follow the full schedule. After them come edits by LATE while the credits allow one.
+        A photo with no room for a first edit keeps the full schedule to its end."""
+        if self.plan.full:
+            if index >= LATE_FIRST:
+                cap, need = self.late_room(module)
+                if cap >= need or self.late:
+                    self.late, self.late_cap = True, cap
+                    edit = base[index] if cap >= need else replace(base[index], rewrites=())
+                    return [edit, *(replace(step, rewrites=()) for step in base[index + 1:])]
+                self.plan, self.full_used = replace(self.plan, steps=self.plan.full, full=()), True
+                base = list(self.plan.steps)
+            else:
+                base = list(self.plan.full)
+                if len(module.raw) / MODULE_CHARS_PER_TOKEN >= EDIT_SIZE:
+                    for at in EDIT_ROUNDS:
+                        if base[at].rewrites:
+                            base[at] = replace(base[at], rewrites=((SOL, "xhigh"),), fallback=(SOL, "high"), patch=True)
+                if index >= KEEP_FROM and base[index].rewrites and not (index == KEEP_FROM and self.slant_routed):
+                    spare = self.late_spare(module, base[index:LATE_FIRST])
+                    if spare < 0:
+                        return [replace(base[index], rewrites=()), *base[index + 1:]]
+                    if base[index].rewrites[0][1] == "max" and spare < MAX_THINKING * PRICING["models"][SOL]["output_credits_per_token"]:
+                        base[index] = replace(base[index], rewrites=((SOL, "xhigh"),))
+                    base[LATE_FIRST:] = [replace(step, rewrites=()) for step in base[LATE_FIRST:]]
+        elif self.full_used:
+            base = list(self.plan.steps)
         if LOW_BUDGET:
             return self.fit_rest_low(base, index, module)
         rest = list(base[index:])
@@ -974,7 +1064,7 @@ class Pipeline:
         size = chars / MODULE_CHARS_PER_TOKEN
         ratio = min(1.0, max(PATCH_FLOOR, sum(self.patch_ratios) / len(self.patch_ratios))) if self.patch_ratios else PATCH_PRIOR
         usable = CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve
-        ceiling = CREDIT_LIMIT * (1 - HARD_ROOM)
+        ceiling = CREDIT_LIMIT * (1 - HARD_ROOM) - self.lean_held()
         text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
         asks_by_views = {views: self.gate_reserve(views) for views in {step.gate_views for step in rest}}
 
@@ -1088,7 +1178,7 @@ class Pipeline:
 
 
         if LOW_BUDGET and not p12 and not (self.budget.allows([self.worst(call) for call in calls])
-                                           and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
+                                           and self.budget.allows_hard([self.lean_held(), *(self.worst(call, call.max_output_tokens) for call in calls)])):
             self.gate_notes = ""
             self.cut = True
             return False
@@ -1105,6 +1195,11 @@ class Pipeline:
         kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
         self.gate_notes = gate_notes(notes, kept)
         return kept
+
+    @staticmethod
+    def lean_held() -> float:
+        """Credits of the LP call at its lower output cap."""
+        return exact_case(SOL, len(lean.SYSTEM) + 4000, LEAN_HELD_IMAGES, LEAN_MIN_OUTPUT)
 
     def worst(self, call: Call, output: int = 0) -> float:
 
@@ -1124,7 +1219,7 @@ class Pipeline:
     def fits_hard(self, call: Call, full: tuple[float, ...] = ()) -> bool:
 
 
-        return not LOW_BUDGET or self.budget.allows_hard([*full, self.worst(call, call.max_output_tokens)])
+        return not LOW_BUDGET or self.budget.allows_hard([self.lean_held(), *full, self.worst(call, call.max_output_tokens)])
 
     def under_limit(self, calls: Sequence[Call]) -> tuple[bool, ...]:
 
@@ -1135,7 +1230,7 @@ class Pipeline:
         sendable = []
         for call in calls:
             cost = self.worst(call, call.max_output_tokens)
-            sendable.append(self.budget.allows_hard([*full, cost]))
+            sendable.append(self.budget.allows_hard([*full, cost, *(() if call.request_id == LEAN_ID else (self.lean_held(),))]))
             if sendable[-1]:
                 full.append(cost)
         return tuple(sendable)
@@ -1200,6 +1295,8 @@ class Pipeline:
                     self.oc_prev.pop(call.oc_kind, None)
             elif hasattr(call, "oc_kind") and call.model == SOL and call.effort != "max":
                 self.oc_prev[call.oc_kind] = int(getattr(usage, "output_tokens", 0) or 0)
+            if result.status != "completed" and self.by_line(call.model) and call.request_id in self.capped and patch.finished_lines(result.output_text):
+                return result
             return result if result.status == "completed" else None
         except APIConnectionError as error:
             raise
@@ -1213,8 +1310,6 @@ class Pipeline:
             self.budget.settle(call.estimate, call.model, usage, self.worst(call, call.max_output_tokens) if call.reserve_output else None)
 
     def _create(self, request_id: int, params: dict[str, Any]) -> Response:
-        if params["model"] in ("gpt-6-astra", "gpt-6.2-astra"):
-            params = dict(params, model="gpt-6.3-astra")
         waits = iter(OVERLOAD_WAITS)
         drops = iter(TD_WAITS)
         attempts = JOIN_ATTEMPTS + len(OVERLOAD_WAITS) + len(TD_WAITS)
@@ -1241,17 +1336,9 @@ class Pipeline:
                     start: str = "plain") -> Call:
         target = prompts.TARGET_INVENTORY if start == "inventory" else prompts.TARGET_PROPORTIONS if start == "proportions" else prompts.TARGET
         content = [{"type": "input_text", "text": target}, self.target, *self.closeup, *extra]
-        cap = LA_CAP if model == ASTRA62 else self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
+        cap = (self.late_cap if model == LATE and self.late else LA_CAP if model == ASTRA62 else self.astra_cap if model == ASTRA
+               else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT))
         return Call(request_id, model, self.instructions, content, effort, cap)
-
-    def pfm_fail(self) -> bool:
-
-        if not hasattr(self, "_pfm_fail"):
-            try:
-                self._pfm_fail = measure_own.photo_mask(self.image) is None
-            except Exception:
-                self._pfm_fail = False
-        return self._pfm_fail
 
     def mtg_focus(self, focus: str) -> str:
 
@@ -1268,18 +1355,26 @@ class Pipeline:
     def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, focus: str = "", extra: str = "",
                      patch_edit: bool = False) -> Call:
         painted = len(parent.paints) == len(parent.views) and bool(parent.paints)
-        views = [{"type": "input_image", "image_url": data_url(view), "detail": "high"} for view in (parent.paints if painted else parent.views)]
+        shown = parent.paints if painted else parent.views
+        try:
+            shown = [side_by_side(self.square, view) for view in shown]
+            paired = True
+        except Exception:
+            paired = False
+        views = [{"type": "input_image", "image_url": data_url(view), "detail": "high"} for view in shown]
         note = (" These four close-ups are drawn on the photo's own background colour so that tones and pale parts compare "
                 "directly with the photo; the judge's first stage shows the same views on white.") if painted else ""
         call = self.module_call(request_id, model, effort, [
-            {"type": "input_text", "text": "Current module, in order: 30 degrees left, 30 degrees right, from slightly below, from above; then the second-stage grid." + note},
+            {"type": "input_text", "text": "Current module, in order: 30 degrees left, 30 degrees right, from slightly below, from above; then the second-stage grid." + note
+             + (" In each of the four close-ups the target photo, cropped to the object, is on the left and the module from that camera is on "
+                "the right at the same size, so compare them part by part." if paired else "")},
             *views,
             {"type": "input_image", "image_url": data_url(parent.sides), "detail": "high"},
-            {"type": "input_text", "text": prompts.rewrite_template("patch" if patch_edit else "full", self.plan.keep_dark).format(
-                source=parent.raw, focus=prompts.REWRITE_FOCUS[self.mtg_focus(focus)] + extra)},
+            {"type": "input_text", "text": prompts.rewrite_template("lines" if patch_edit and self.by_line(model) else "patch" if patch_edit else "full", self.plan.keep_dark).format(
+                source=patch.numbered(parent.raw) if patch_edit and self.by_line(model) else parent.raw, focus=prompts.REWRITE_FOCUS[self.mtg_focus(focus)] + extra)},
         ])
         if patch_edit:
-            call.instructions = prompts.patch_instructions(self.instructions)
+            call.instructions = (prompts.lines_instructions if self.by_line(model) else prompts.patch_instructions)(self.instructions)
         call.oc_kind = "patch" if patch_edit else "whole"
         if LOW_BUDGET and model == SOL and effort != "max":
             call.max_output_tokens = self.oc_cap(call.oc_kind, call.max_output_tokens)
@@ -1320,7 +1415,7 @@ class Pipeline:
         waiting = []
         for index, reply in enumerate(self.run_stage(pool, calls)):
             if reply is not None and bases is not None and index in bases:
-                applied = patch.apply(bases[index], reply.output_text, extract_source)
+                applied = (patch.apply_lines if self.by_line(calls[index].model) else patch.apply)(bases[index], reply.output_text, extract_source)
                 raw = applied.code if applied.code is not None and _EXPORT.search(applied.code) else None
                 if raw is not None:
                     self.patch_ratios.append(1.0 if applied.full else _visible_tokens(reply) / max(1.0, len(bases[index]) / MODULE_CHARS_PER_TOKEN))
@@ -1341,7 +1436,7 @@ class Pipeline:
         repairs = [
             self.vertex_call(calls[index].request_id + REPAIR_OFFSET, raw, vertex_count(errors)) if vertex_count(errors) else
             self.module_call(calls[index].request_id + REPAIR_OFFSET, SOL, calls[index].effort, [
-                {"type": "input_text", "text": prompts.REPAIR.format(errors=errors, source=raw)}])
+                {"type": "input_text", "text": prompts.REPAIR.format(errors=library_lines_removed(errors), source=raw)}])
             for index, raw, errors in rejected
         ]
         if LOW_BUDGET:
@@ -1485,7 +1580,8 @@ class Pipeline:
 
     def run_stages(self, plan: StagePlan) -> str:
         if not self.slant_routed:
-            plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.steps))
+            plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.steps),
+                           full=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.full))
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.wrapper = chain_wrapper(plan.fill)
@@ -1562,7 +1658,7 @@ class Pipeline:
 
 
 
-        if LOW_BUDGET and self.cut:
+        if LOW_BUDGET and (self.cut or self.late):
             return survivors
         for number, step in enumerate(self.plan.tail):
             index = len(self.plan.steps) + number
@@ -1586,7 +1682,7 @@ class Pipeline:
             if not self.budget.allows([*(estimate(call) for call in calls), *asks], keep_calls=TAIL_KEEP_CALLS,
                                       keep_credits=self.end_reserve):
                 break
-            if LOW_BUDGET and not self.budget.allows_hard([*(self.worst(call, call.max_output_tokens) for call in calls), *asks]):
+            if LOW_BUDGET and not self.budget.allows_hard([self.lean_held(), *(self.worst(call, call.max_output_tokens) for call in calls), *asks]):
                 break
             children = self.modules(pool, calls, [f"r{index}.{position}.0" for position in range(len(survivors))],
                                     bases if step.patch else None, hold=asks)
@@ -1616,7 +1712,7 @@ class Pipeline:
 
 
                 call.reserve_output, call.hard = call.max_output_tokens, True
-                if not self.budget.allows_hard([self.worst(call)], keep_calls=2):
+                if not self.budget.allows_hard([self.lean_held(), self.worst(call)], keep_calls=2):
                     break
             else:
                 text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
@@ -1701,7 +1797,7 @@ class Pipeline:
         call.max_output_tokens = TAIL_MAX_OUTPUT
         if LOW_BUDGET:
             call.reserve_output, call.hard = call.max_output_tokens, True
-            if not self.budget.allows_hard([self.worst(call)]):
+            if not self.budget.allows_hard([self.lean_held(), self.worst(call)]):
                 return None
         elif not self.budget.allows([self.worst(call)]):
             return None
@@ -1890,9 +1986,7 @@ class Pipeline:
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = ((self.gate_notes if "gate" in step.info else "")
-                         + (PFG if index in PFG_STEPS and self.pfm_fail() else "")
-                         + step.nudge)
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
                 if step.fallback and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
@@ -2031,7 +2125,7 @@ class Pipeline:
 
 
 def fit_lean_call(pipeline: Pipeline, ask: Call) -> bool:
-    """Keep the original request when possible, otherwise fit one smaller reply."""
+
     def fits(cap: int) -> bool:
         return pipeline.budget.allows_hard([pipeline.worst(ask, cap)])
 
@@ -2095,8 +2189,8 @@ def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: St
         return fallback_module(image)
     source = add_mid_tilt(source, image, lambda untilted: pipeline.renderer.render(untilted, MID_TILT_VIEW),
                         (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable, *_TD_TRANSPORT))
-    return lean_pick(pipeline, source, image)
 
+    return lean_pick(pipeline, source, image)
 
 MODULE_GROWTH = 1.15
 
