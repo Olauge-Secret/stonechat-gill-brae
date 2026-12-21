@@ -71,17 +71,10 @@ def _locate(lines: list[str], number: int, start: str) -> int | None:
     want = _NUMBER.sub("", start).strip()
     if not want:
         return number - 1 if 1 <= number <= len(lines) and not lines[number - 1].strip() else None
-    wants = [want]
-    if len(want) > 2 and want[0] == want[-1] == '"':
-        inner = _NUMBER.sub("", want[1:-1])
-        wants += [inner.strip(), inner.replace('\\"', '"').replace("\\\\", "\\").strip()]
-    for want in filter(None, wants):
-        for step in range(NEAR + 1):
-            hits = [i for i in {number - 1 - step, number - 1 + step} if 0 <= i < len(lines) and lines[i].strip().startswith(want)]
-            if len(hits) == 1:
-                return hits[0]
-            if hits:
-                return None
+    for step in range(NEAR + 1):
+        hits = [i for i in {number - 1 - step, number - 1 + step} if 0 <= i < len(lines) and lines[i].strip().startswith(want)]
+        if hits:
+            return hits[0] if len(hits) == 1 else None
     return None
 
 
