@@ -109,3 +109,7 @@ _PARTSTEP = (" This is the parts step. Go over the photo from top to bottom and 
 ACTIVE_PLAN = _replace(ACTIVE_PLAN, full=tuple(_LE), steps=tuple(_LE[:5]) + (
     _replace(_LE[9], rewrites=(("gpt-6.3-astra", "high"),), fallback=None, patch=True, nudge=_PARTS),) + (
     _replace(_LE[9], rewrites=(("gpt-6.3-astra", "high"),), fallback=None, patch=True, nudge=_PARTSTEP),) * 8)
+
+
+ACTIVE_PLAN = _replace(ACTIVE_PLAN, draft_review=True)
+assert "gate" in ACTIVE_PLAN.steps[0].info
